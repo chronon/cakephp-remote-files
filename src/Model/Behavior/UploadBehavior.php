@@ -127,7 +127,7 @@ class UploadBehavior extends Behavior
      * @param \Cake\Datasource\EntityInterface $entity The entity being saved
      * @param \Psr\Http\Message\UploadedFileInterface $file The uploaded file
      * @return void
-     * @throws \Cake\Core\Exception\CakeException When the file could not be written
+     * @throws \Cake\Core\Exception\CakeException When the file could not be written or sent to Cloudflare Images
      */
     protected function upload(
         string $field,
@@ -152,8 +152,11 @@ class UploadBehavior extends Behavior
         $entity->set($settings['remoteField'], $remote);
         $entity->set($settings['extField'], $extension);
 
-        if ($settings['cloudflareImage']) {
-            $this->cloudflare()->uploadUrl($this->manager->getRemoteUrl($fileName), $remote);
+        if (
+            $settings['cloudflareImage'] &&
+            !$this->cloudflare()->uploadUrl($this->manager->getRemoteUrl($fileName), $remote)
+        ) {
+            throw new CakeException("There was an error uploading `{$fileName}` to Cloudflare Images");
         }
     }
 
