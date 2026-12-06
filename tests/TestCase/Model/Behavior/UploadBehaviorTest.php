@@ -59,10 +59,11 @@ class UploadBehaviorTest extends RemoteFilesTestCase
         return new UploadedFile($stream, 13, $error, $name, 'application/pdf');
     }
 
-    protected function fakeCloudflare(int $responses): void
+    protected function fakeCloudflare(int $responses, int $status = 200): void
     {
         $this->cloudflareRequests = [];
-        $queue = array_fill(0, $responses, new Response(200, [], '{"success":true}'));
+        $body = json_encode(['success' => $status === 200]);
+        $queue = array_fill(0, $responses, new Response($status, [], $body));
         $stack = HandlerStack::create(new MockHandler($queue));
         $stack->push(Middleware::history($this->cloudflareRequests));
         TestUploadBehavior::$cloudflare = new CloudflareImage([], new Client(['handler' => $stack]));
@@ -199,5 +200,20 @@ class UploadBehaviorTest extends RemoteFilesTestCase
         $delete = $this->cloudflareRequests[1]['request'];
         $this->assertSame('DELETE', $delete->getMethod());
         $this->assertStringEndsWith("/images/v1/{$remote}", (string)$delete->getUri());
+    }
+
+    public function testCloudflareImageUploadFailureThrows(): void
+    {
+        $this->fakeCloudflare(1, 500);
+        $Uploads = $this->table(['filename' => ['cloudflareImage' => true]]);
+        $entity = $Uploads->newEntity(['filename' => $this->upload()]);
+
+        try {
+            $Uploads->save($entity);
+            $this->fail('Expected a CakeException');
+        } catch (CakeException $e) {
+            $this->assertStringContainsString('Cloudflare Images', $e->getMessage());
+        }
+        $this->assertSame(0, $Uploads->find()->count());
     }
 }
