@@ -4,12 +4,12 @@ declare(strict_types=1);
 namespace RemoteFiles\Lib;
 
 use Cake\Core\Configure;
+use Cake\Http\Client;
+use Cake\Http\Client\Response;
 use Cake\Log\Log;
-use GuzzleHttp\Client;
-use GuzzleHttp\Exception\BadResponseException;
-use GuzzleHttp\Exception\GuzzleException;
 use InvalidArgumentException;
-use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Client\ClientExceptionInterface;
+use Psr\Http\Message\UploadedFileInterface;
 
 class CloudflareImage
 {
@@ -21,7 +21,7 @@ class CloudflareImage
 
     /**
      * @param array{token?: string, account?: string, apiUrl?: string} $config Overrides for the configured values
-     * @param \GuzzleHttp\Client|null $client HTTP client, defaults to `clientFactory()`
+     * @param \Cake\Http\Client|null $client HTTP client, defaults to `clientFactory()`
      * @throws \InvalidArgumentException When token, account or apiUrl is missing
      */
     public function __construct(array $config = [], ?Client $client = null)
@@ -40,7 +40,7 @@ class CloudflareImage
     }
 
     /**
-     * @return \GuzzleHttp\Client
+     * @return \Cake\Http\Client
      */
     public function clientFactory(): Client
     {
@@ -48,109 +48,87 @@ class CloudflareImage
     }
 
     /**
-     * Upload an image to Cloudflare by URL. An image that already exists counts as success.
+     * Uploads an image file under the given ID.
      *
-     * @param string $url The URL to fetch
+     * @param \Psr\Http\Message\UploadedFileInterface $file The image file
      * @param string $id The ID to use for the image
      * @return bool
      */
-    public function uploadUrl(string $url, string $id): bool
+    public function upload(UploadedFileInterface $file, string $id): bool
     {
-        try {
-            $response = $this->request('POST', $this->apiUrl, [
-                'multipart' => [
-                    ['name' => 'url', 'contents' => $url],
-                    ['name' => 'id', 'contents' => $id],
-                ],
-            ]);
-        } catch (BadResponseException $e) {
-            if ($e->getResponse()->getStatusCode() === 409) {
-                return true;
-            }
-            Log::error(__METHOD__ . ": Error Id: {$id}: " . $e->getMessage());
+        $response = $this->request('post', $this->apiUrl, ['file' => $file, 'id' => $id], $id, __METHOD__);
 
-            return false;
-        } catch (GuzzleException $e) {
-            Log::error(__METHOD__ . ": Error Id: {$id}: " . $e->getMessage());
-
-            return false;
-        }
-
-        return $this->parseResponse($response, $id, __METHOD__);
+        return $response !== null && $this->parseResponse($response, $id, __METHOD__);
     }
 
     /**
-     * Delete an image on Cloudflare by ID.
+     * Deletes an image.
      *
-     * @param string $id The image ID to delete
+     * @param string $id The image ID
      * @return bool
      */
     public function delete(string $id): bool
     {
-        try {
-            $response = $this->request('DELETE', "{$this->apiUrl}/{$id}");
-        } catch (GuzzleException $e) {
-            Log::error(__METHOD__ . ": Error Deleting Id: {$id}: " . $e->getMessage());
+        $response = $this->request('delete', "{$this->apiUrl}/{$id}", [], $id, __METHOD__);
 
-            return false;
-        }
-
-        return $this->parseResponse($response, $id, __METHOD__);
+        return $response !== null && $this->parseResponse($response, $id, __METHOD__);
     }
 
     /**
-     * Get an image's details from Cloudflare by ID.
+     * Gets an image's details as the raw JSON response.
      *
-     * @param string $id The image ID to get
-     * @return string|null The JSON response body, or null on failure
+     * @param string $id The image ID
+     * @return string|null
      */
     public function get(string $id): ?string
     {
-        try {
-            $response = $this->request('GET', "{$this->apiUrl}/{$id}");
-        } catch (GuzzleException $e) {
-            Log::error(__METHOD__ . ": Error Getting Id: {$id}: " . $e->getMessage());
+        $response = $this->request('get', "{$this->apiUrl}/{$id}", [], $id, __METHOD__);
 
-            return null;
-        }
-
-        return $response->getStatusCode() === 200 ? (string)$response->getBody() : null;
+        return $response?->getStatusCode() === 200 ? $response->getStringBody() : null;
     }
 
     /**
-     * Whether a Cloudflare API response reports success.
+     * Whether a response is a 200 with `success: true`.
      *
-     * @param \Psr\Http\Message\ResponseInterface $response The API response
+     * @param \Cake\Http\Client\Response $response The response
      * @param string $id The image ID, for logging
      * @param string $method The calling method, for logging
      * @return bool
      */
-    public function parseResponse(ResponseInterface $response, string $id, string $method): bool
+    public function parseResponse(Response $response, string $id, string $method): bool
     {
-        if ($response->getStatusCode() !== 200) {
-            return false;
-        }
-
-        $body = json_decode((string)$response->getBody(), true);
-        if (is_array($body) && ($body['success'] ?? false) === true) {
+        $body = $response->getJson();
+        if ($response->getStatusCode() === 200 && is_array($body) && ($body['success'] ?? false) === true) {
             return true;
         }
-        Log::error(__METHOD__ . ": Error Id: {$id} Method: {$method}");
+        Log::error("{$method}: Error Id: {$id}: HTTP {$response->getStatusCode()}");
 
         return false;
     }
 
     /**
-     * @param string $method HTTP method
-     * @param string $uri Request URI
-     * @param array<string, mixed> $options Guzzle request options
-     * @return \Psr\Http\Message\ResponseInterface
-     * @throws \GuzzleHttp\Exception\GuzzleException
+     * Sends an authenticated request, logging and returning null on a network error.
+     *
+     * @param string $method `get`, `post` or `delete`
+     * @param string $url The URL
+     * @param array<string, mixed> $data Request data
+     * @param string $id The image ID, for logging
+     * @param string $caller The calling method, for logging
+     * @return \Cake\Http\Client\Response|null
      */
-    protected function request(string $method, string $uri, array $options = []): ResponseInterface
+    protected function request(string $method, string $url, array $data, string $id, string $caller): ?Response
     {
-        $options['headers']['Authorization'] = 'Bearer ' . $this->token;
+        $options = ['headers' => ['Authorization' => 'Bearer ' . $this->token]];
+        try {
+            return match ($method) {
+                'post' => $this->client->post($url, $data, $options),
+                'delete' => $this->client->delete($url, [], $options),
+                default => $this->client->get($url, [], $options),
+            };
+        } catch (ClientExceptionInterface $e) {
+            Log::error("{$caller}: Error Id: {$id}: " . $e->getMessage());
 
-        return $this->client->request($method, $uri, $options);
+            return null;
+        }
     }
 }

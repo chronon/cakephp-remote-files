@@ -141,23 +141,22 @@ class UploadBehavior extends Behavior
         $remote = Configure::read('RemoteFiles.globalPrefix', '') . $prefix . '-' . Text::uuid();
         $fileName = "{$remote}.{$extension}";
 
-        $stream = $file->getStream();
-        if ($stream->isSeekable()) {
-            $stream->rewind();
-        }
-        if (!$this->manager->remoteWrite($fileName, $stream->getContents())) {
-            throw new CakeException("There was an error remote writing `{$fileName}`");
+        if ($settings['cloudflareImage']) {
+            if (!$this->cloudflare()->upload($file, $remote)) {
+                throw new CakeException("There was an error uploading `{$fileName}` to Cloudflare Images");
+            }
+        } else {
+            $stream = $file->getStream();
+            if ($stream->isSeekable()) {
+                $stream->rewind();
+            }
+            if (!$this->manager->remoteWrite($fileName, $stream->getContents())) {
+                throw new CakeException("There was an error remote writing `{$fileName}`");
+            }
         }
         $entity->set($field, $clientName);
         $entity->set($settings['remoteField'], $remote);
         $entity->set($settings['extField'], $extension);
-
-        if (
-            $settings['cloudflareImage'] &&
-            !$this->cloudflare()->uploadUrl($this->manager->getRemoteUrl($fileName), $remote)
-        ) {
-            throw new CakeException("There was an error uploading `{$fileName}` to Cloudflare Images");
-        }
     }
 
     /**

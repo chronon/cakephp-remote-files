@@ -5,15 +5,13 @@ namespace RemoteFiles\Test\TestCase\Model\Behavior;
 
 use Cake\Core\Configure;
 use Cake\Core\Exception\CakeException;
+use Cake\Http\Client;
+use Cake\Http\Client\Response;
 use Cake\ORM\Table;
-use GuzzleHttp\Client;
-use GuzzleHttp\Handler\MockHandler;
-use GuzzleHttp\HandlerStack;
-use GuzzleHttp\Middleware;
-use GuzzleHttp\Psr7\Response;
 use Laminas\Diactoros\StreamFactory;
 use Laminas\Diactoros\UploadedFile;
 use RemoteFiles\Lib\CloudflareImage;
+use RemoteFiles\Test\TestApp\Http\QueueAdapter;
 use RemoteFiles\Test\TestApp\Lib\RecordingManager;
 use RemoteFiles\Test\TestApp\Model\Behavior\TestUploadBehavior;
 use RemoteFiles\Test\TestCase\RemoteFilesTestCase;
@@ -27,7 +25,7 @@ class UploadBehaviorTest extends RemoteFilesTestCase
     /**
      * @var list<array{request: \Psr\Http\Message\RequestInterface}>
      */
-    protected array $cloudflareRequests = [];
+    protected QueueAdapter $cloudflareAdapter;
 
     protected function setUp(): void
     {
@@ -61,12 +59,10 @@ class UploadBehaviorTest extends RemoteFilesTestCase
 
     protected function fakeCloudflare(int $responses, int $status = 200): void
     {
-        $this->cloudflareRequests = [];
-        $body = json_encode(['success' => $status === 200]);
-        $queue = array_fill(0, $responses, new Response($status, [], $body));
-        $stack = HandlerStack::create(new MockHandler($queue));
-        $stack->push(Middleware::history($this->cloudflareRequests));
-        TestUploadBehavior::$cloudflare = new CloudflareImage([], new Client(['handler' => $stack]));
+        $body = (string)json_encode(['success' => $status === 200]);
+        $queue = array_fill(0, $responses, new Response(["HTTP/1.1 {$status} Status"], $body));
+        $this->cloudflareAdapter = new QueueAdapter($queue);
+        TestUploadBehavior::$cloudflare = new CloudflareImage([], new Client(['adapter' => $this->cloudflareAdapter]));
     }
 
     public function testColumnTypeMapped(): void
@@ -190,14 +186,15 @@ class UploadBehaviorTest extends RemoteFilesTestCase
         $Uploads->saveOrFail($entity);
         $remote = $entity->get('remote');
 
-        $upload = $this->cloudflareRequests[0]['request'];
+        $this->assertSame([], RecordingManager::$writes, 'Images go straight to Cloudflare, not to storage');
+        $upload = $this->cloudflareAdapter->requests[0];
         $this->assertSame('POST', $upload->getMethod());
         $body = (string)$upload->getBody();
-        $this->assertStringContainsString("https://remote.test/{$remote}.PDF", $body);
-        $this->assertStringContainsString($remote, $body);
+        $this->assertStringContainsString('file contents', $body);
+        $this->assertMatchesRegularExpression("/name=\"id\"\r\n\r\n{$remote}\r\n/", $body);
 
         $this->assertTrue($Uploads->delete($entity));
-        $delete = $this->cloudflareRequests[1]['request'];
+        $delete = $this->cloudflareAdapter->requests[1];
         $this->assertSame('DELETE', $delete->getMethod());
         $this->assertStringEndsWith("/images/v1/{$remote}", (string)$delete->getUri());
     }
