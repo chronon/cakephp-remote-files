@@ -57,6 +57,17 @@ class CloudflareImageTest extends RemoteFilesTestCase
         $this->assertInstanceOf(Client::class, (new CloudflareImage())->client);
     }
 
+    public function testClientConfig(): void
+    {
+        $adapter = new QueueAdapter([$this->response(200, '{"success":true}')]);
+        Configure::write('RemoteFiles.Cloudflare.Images.clientConfig', ['adapter' => $adapter, 'timeout' => 5]);
+
+        $cloudflare = new CloudflareImage();
+        $this->assertSame(5, $cloudflare->client->getConfig('timeout'));
+        $this->assertTrue($cloudflare->delete('17'));
+        $this->assertCount(1, $adapter->requests);
+    }
+
     public function testMissingConfigThrows(): void
     {
         Configure::delete('RemoteFiles.Cloudflare.Images.Auth.token');

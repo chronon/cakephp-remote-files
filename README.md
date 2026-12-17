@@ -49,6 +49,8 @@ Files are stored in Cloudflare R2 by default:
                 'account' => env('CLOUDFLARE_ACCOUNT_ID'),
                 'token' => env('CLOUDFLARE_IMAGES_TOKEN'),
             ],
+            // Optional, passed to Cake\Http\Client, e.g. a `timeout`, or an `adapter` to stub requests in tests.
+            'clientConfig' => [],
         ],
     ],
 ],

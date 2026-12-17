@@ -40,11 +40,13 @@ class CloudflareImage
     }
 
     /**
+     * A client built from `RemoteFiles.Cloudflare.Images.clientConfig`, e.g. a timeout or a test adapter.
+     *
      * @return \Cake\Http\Client
      */
     public function clientFactory(): Client
     {
-        return new Client();
+        return new Client((array)Configure::read('RemoteFiles.Cloudflare.Images.clientConfig', []));
     }
 
     /**
