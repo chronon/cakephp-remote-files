@@ -3,72 +3,138 @@ declare(strict_types=1);
 
 namespace RemoteFiles\Test\TestCase\Lib;
 
-use Aws\CommandInterface;
-use Aws\MockHandler;
-use Aws\Result;
-use Aws\S3\Exception\S3Exception;
+use AsyncAws\S3\S3Client;
 use Cake\Core\Configure;
+use Cake\Core\Exception\CakeException;
 use RemoteFiles\Lib\S3Manager;
 use RemoteFiles\Test\TestCase\RemoteFilesTestCase;
+use Symfony\Component\HttpClient\MockHttpClient;
+use Symfony\Component\HttpClient\Response\MockResponse;
 
 class S3ManagerTest extends RemoteFilesTestCase
 {
-    protected MockHandler $aws;
+    /**
+     * @var list<array{method: string, url: string, body: string}>
+     */
+    protected array $requests = [];
 
-    protected function setUp(): void
+    /**
+     * A manager for the named storage whose client answers every request with `$status`.
+     *
+     * @param string $storage The storage config to use
+     * @param int $status The HTTP status to answer with
+     * @return \RemoteFiles\Lib\S3Manager
+     */
+    protected function manager(string $storage = 'S3', int $status = 200): S3Manager
     {
-        parent::setUp();
-        $this->aws = new MockHandler();
-        Configure::write('RemoteFiles.S3.clientConfig.handler', $this->aws);
+        $this->requests = [];
+        $http = new MockHttpClient(function (string $method, string $url, array $options) use ($status) {
+            $this->requests[] = ['method' => $method, 'url' => $url, 'body' => (string)($options['body'] ?? '')];
+            $body = $status === 200 ? '' : '<Error><Code>AccessDenied</Code><Message>denied</Message></Error>';
+
+            return new MockResponse($body, ['http_code' => $status]);
+        });
+        $config = Configure::read("RemoteFiles.{$storage}");
+        $client = new S3Client((new S3Manager($config))->clientConfig(), null, $http);
+
+        return new S3Manager($config, $client);
     }
 
-    public function testGetRemoteUrl(): void
+    public function testMissingBucketThrows(): void
+    {
+        $this->expectException(CakeException::class);
+        new S3Manager(['prefix' => 'files']);
+    }
+
+    public function testRemoteWriteS3(): void
+    {
+        $this->assertTrue($this->manager()->remoteWrite('foo.txt', 'contents'));
+        $this->assertSame('PUT', $this->requests[0]['method']);
+        $this->assertSame('https://test-bucket.s3.us-east-2.amazonaws.com/files/test/foo.txt', $this->requests[0]['url']);
+        $this->assertSame('contents', $this->requests[0]['body']);
+    }
+
+    public function testRemoteWriteR2(): void
+    {
+        $this->assertTrue($this->manager('R2')->remoteWrite('foo.txt', 'contents'));
+        $this->assertSame(
+            'https://cfaccount123.r2.cloudflarestorage.com/r2-bucket/files/test/foo.txt',
+            $this->requests[0]['url'],
+        );
+    }
+
+    public function testRemoteWriteFailure(): void
+    {
+        $this->assertFalse($this->manager('S3', 403)->remoteWrite('foo.txt', 'contents'));
+    }
+
+    public function testRemoteDelete(): void
+    {
+        $this->assertTrue($this->manager('R2')->remoteDelete('foo.txt'));
+        $this->assertSame('DELETE', $this->requests[0]['method']);
+        $this->assertSame(
+            'https://cfaccount123.r2.cloudflarestorage.com/r2-bucket/files/test/foo.txt',
+            $this->requests[0]['url'],
+        );
+    }
+
+    public function testRemoteDeleteFailure(): void
+    {
+        $this->assertFalse($this->manager('R2', 403)->remoteDelete('foo.txt'));
+    }
+
+    public function testR2ClientDefaults(): void
+    {
+        $config = (new S3Manager(Configure::read('RemoteFiles.R2')))->clientConfig();
+
+        $this->assertSame('https://cfaccount123.r2.cloudflarestorage.com', $config['endpoint']);
+        $this->assertSame('auto', $config['region']);
+        $this->assertSame('true', $config['pathStyleEndpoint']);
+    }
+
+    public function testClientConfigOverridesR2Defaults(): void
+    {
+        $config = (new S3Manager([
+            'bucket' => 'b',
+            'accountId' => 'abc',
+            'clientConfig' => ['region' => 'wnam', 'endpoint' => null],
+        ]))->clientConfig();
+
+        $this->assertSame('wnam', $config['region']);
+        $this->assertSame('https://abc.r2.cloudflarestorage.com', $config['endpoint'], 'A null value keeps the default');
+    }
+
+    public function testGetRemoteUrlS3Default(): void
     {
         $this->assertSame(
             'https://test-bucket.s3.amazonaws.com/files/test/foo.pdf',
-            (new S3Manager())->getRemoteUrl('foo.pdf'),
+            (new S3Manager(Configure::read('RemoteFiles.S3')))->getRemoteUrl('foo.pdf'),
         );
     }
 
     public function testGetRemoteUrlWithoutPrefix(): void
     {
-        Configure::write('RemoteFiles.S3.prefix', '');
-
-        $this->assertSame('https://test-bucket.s3.amazonaws.com/foo.pdf', (new S3Manager())->getRemoteUrl('foo.pdf'));
+        $this->assertSame(
+            'https://test-bucket.s3.amazonaws.com/foo.pdf',
+            (new S3Manager(['bucket' => 'test-bucket', 'prefix' => '']))->getRemoteUrl('foo.pdf'),
+        );
     }
 
-    public function testRemoteWrite(): void
+    public function testGetRemoteUrlPublicUrl(): void
     {
-        $this->aws->append(new Result([]));
+        $config = ['publicUrl' => 'https://files.example.com/'] + Configure::read('RemoteFiles.R2');
 
-        $this->assertTrue((new S3Manager())->remoteWrite('foo.txt', 'contents'));
-        $command = $this->aws->getLastCommand();
-        $this->assertSame('PutObject', $command->getName());
-        $this->assertSame('test-bucket', $command['Bucket']);
-        $this->assertSame('files/test/foo.txt', $command['Key']);
+        $this->assertSame(
+            'https://files.example.com/files/test/foo.pdf',
+            (new S3Manager($config))->getRemoteUrl('foo.pdf'),
+        );
     }
 
-    public function testRemoteWriteFailure(): void
+    public function testGetRemoteUrlR2WithoutPublicUrlThrows(): void
     {
-        $this->aws->append(fn(CommandInterface $command) => new S3Exception('denied', $command));
+        $config = ['publicUrl' => ''] + Configure::read('RemoteFiles.R2');
 
-        $this->assertFalse((new S3Manager())->remoteWrite('foo.txt', 'contents'));
-    }
-
-    public function testRemoteDelete(): void
-    {
-        $this->aws->append(new Result([]));
-
-        $this->assertTrue((new S3Manager())->remoteDelete('foo.txt'));
-        $command = $this->aws->getLastCommand();
-        $this->assertSame('DeleteObject', $command->getName());
-        $this->assertSame('files/test/foo.txt', $command['Key']);
-    }
-
-    public function testRemoteDeleteFailure(): void
-    {
-        $this->aws->append(fn(CommandInterface $command) => new S3Exception('denied', $command));
-
-        $this->assertFalse((new S3Manager())->remoteDelete('foo.txt'));
+        $this->expectException(CakeException::class);
+        (new S3Manager($config))->getRemoteUrl('foo.pdf');
     }
 }

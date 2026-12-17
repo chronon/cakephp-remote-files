@@ -3,24 +3,52 @@ declare(strict_types=1);
 
 namespace RemoteFiles\Lib;
 
-use Aws\S3\S3Client;
-use Cake\Core\Configure;
+use AsyncAws\Core\Exception\Exception as AsyncAwsException;
+use AsyncAws\S3\S3Client;
+use Cake\Core\Exception\CakeException;
 use Cake\Log\Log;
-use League\Flysystem\AwsS3V3\AwsS3V3Adapter;
-use League\Flysystem\Filesystem;
-use League\Flysystem\FilesystemException;
 
+/**
+ * Stores files through the S3 API, on Cloudflare R2 or Amazon S3.
+ *
+ * Config keys:
+ *
+ * - `bucket`: required
+ * - `prefix`: prepended to every key
+ * - `publicUrl`: base URL files are served from. Required for R2; defaults to the bucket's S3 URL otherwise
+ * - `accountId`: Cloudflare account ID. Sets the R2 endpoint, `auto` region and path-style requests
+ * - `clientConfig`: passed to `AsyncAws\S3\S3Client`, overriding the R2 defaults
+ */
 class S3Manager implements RemoteManagerInterface
 {
+    protected ?S3Client $client;
+
+    /**
+     * @param array<string, mixed> $config Storage config
+     * @param \AsyncAws\S3\S3Client|null $client Client to use instead of one built from the config
+     * @throws \Cake\Core\Exception\CakeException When `bucket` is missing
+     */
+    public function __construct(protected array $config = [], ?S3Client $client = null)
+    {
+        if (!is_string($config['bucket'] ?? null) || $config['bucket'] === '') {
+            throw new CakeException('RemoteFiles storage config requires a `bucket`');
+        }
+        $this->client = $client;
+    }
+
     /**
      * @inheritDoc
      */
     public function remoteWrite(string $path, string $contents): bool
     {
         try {
-            $this->filesystem()->write($path, $contents);
-        } catch (FilesystemException $exception) {
-            Log::error($exception->getMessage());
+            $this->client()->putObject([
+                'Bucket' => $this->config['bucket'],
+                'Key' => $this->key($path),
+                'Body' => $contents,
+            ])->resolve();
+        } catch (AsyncAwsException $exception) {
+            Log::error(__METHOD__ . ": {$path}: " . $exception->getMessage());
 
             return false;
         }
@@ -34,9 +62,12 @@ class S3Manager implements RemoteManagerInterface
     public function remoteDelete(string $remote): bool
     {
         try {
-            $this->filesystem()->delete($remote);
-        } catch (FilesystemException $exception) {
-            Log::error($exception->getMessage());
+            $this->client()->deleteObject([
+                'Bucket' => $this->config['bucket'],
+                'Key' => $this->key($remote),
+            ])->resolve();
+        } catch (AsyncAwsException $exception) {
+            Log::error(__METHOD__ . ": {$remote}: " . $exception->getMessage());
 
             return false;
         }
@@ -45,46 +76,68 @@ class S3Manager implements RemoteManagerInterface
     }
 
     /**
-     * @inheritDoc
+     * The public URL of a remote file.
+     *
+     * @param string $remote The remote path
+     * @return string
+     * @throws \Cake\Core\Exception\CakeException When a custom endpoint is used without a `publicUrl`
      */
     public function getRemoteUrl(string $remote): string
     {
-        $host = Configure::read('RemoteFiles.S3.clientConfig.bucket') . '.'
-            . Configure::read('RemoteFiles.S3.deliveryBase', 's3.amazonaws.com');
-        $path = array_filter([Configure::read('RemoteFiles.S3.prefix'), $remote], fn($part) => (string)$part !== '');
+        $base = (string)($this->config['publicUrl'] ?? '');
+        if ($base === '') {
+            if (isset($this->clientConfig()['endpoint'])) {
+                throw new CakeException(
+                    'RemoteFiles storage config requires a `publicUrl` for R2 or a custom endpoint',
+                );
+            }
+            $base = "https://{$this->config['bucket']}.s3.amazonaws.com";
+        }
 
-        return "https://{$host}/" . implode('/', $path);
+        return rtrim($base, '/') . '/' . $this->key($remote);
     }
 
     /**
-     * Create the AWS S3 client.
+     * Client config, with the R2 defaults when `accountId` is set.
      *
-     * @return \Aws\S3\S3Client
+     * @return array<\AsyncAws\Core\Configuration::OPTION_*, string>
      */
-    public function clientFactory(): S3Client
+    public function clientConfig(): array
     {
-        return new S3Client(Configure::read('RemoteFiles.S3.clientConfig'));
+        $defaults = [];
+        $accountId = (string)($this->config['accountId'] ?? '');
+        if ($accountId !== '') {
+            $defaults = [
+                'endpoint' => "https://{$accountId}.r2.cloudflarestorage.com",
+                'region' => 'auto',
+                'pathStyleEndpoint' => 'true',
+            ];
+        }
+
+        /** @var array<\AsyncAws\Core\Configuration::OPTION_*, string> $config */
+        $config = array_filter((array)($this->config['clientConfig'] ?? []), fn($value) => $value !== null);
+
+        return $config + $defaults;
     }
 
     /**
-     * Create the Flysystem S3 adapter.
+     * The object key for a remote path.
      *
-     * @return \League\Flysystem\AwsS3V3\AwsS3V3Adapter
+     * @param string $path The remote path
+     * @return string
      */
-    public function adapterFactory(): AwsS3V3Adapter
+    protected function key(string $path): string
     {
-        return new AwsS3V3Adapter(
-            $this->clientFactory(),
-            Configure::read('RemoteFiles.S3.clientConfig.bucket'),
-            (string)Configure::read('RemoteFiles.S3.prefix'),
-        );
+        $prefix = trim((string)($this->config['prefix'] ?? ''), '/');
+
+        return $prefix === '' ? $path : "{$prefix}/{$path}";
     }
 
     /**
-     * @return \League\Flysystem\Filesystem
+     * @return \AsyncAws\S3\S3Client
      */
-    protected function filesystem(): Filesystem
+    protected function client(): S3Client
     {
-        return new Filesystem($this->adapterFactory());
+        return $this->client ??= new S3Client($this->clientConfig());
     }
 }
