@@ -1,12 +1,12 @@
 # RemoteFiles plugin for CakePHP
 
-Uploads files to S3 (optionally mirroring images to Cloudflare Images) through an ORM behavior, and builds
-their URLs in views.
+Uploads files to Cloudflare R2 or Amazon S3, and images to Cloudflare Images, through an ORM behavior, and
+builds their URLs in views.
 
 ## Requirements
 
 * PHP 8.5+
-* CakePHP 5.4+
+* CakePHP 5.4.5+
 
 ## Installation
 
@@ -17,25 +17,25 @@ bin/cake plugin load RemoteFiles
 
 ## Configuration
 
+Files are stored in Cloudflare R2 by default:
+
 ```php
 'RemoteFiles' => [
-    'RemoteStorage' => 'S3',
+    // Optional, the storage config to use. Defaults to `R2`.
+    'RemoteStorage' => 'R2',
     // Optional, prepended to every uploaded file name.
     'globalPrefix' => '',
-    'S3' => [
-        // A class in RemoteFiles\Lib, or a fully qualified class implementing RemoteManagerInterface.
-        'managerClass' => 'S3Manager',
-        'deliveryBase' => 's3.amazonaws.com',
+    'R2' => [
+        // Sets the R2 endpoint, `auto` region and path-style requests.
+        'accountId' => env('CLOUDFLARE_ACCOUNT_ID'),
+        'bucket' => env('R2_BUCKET'),
         'prefix' => 'files/example.com',
-        // Passed to Aws\S3\S3Client.
+        // Required for R2: the bucket's custom domain or r2.dev URL.
+        'publicUrl' => env('R2_PUBLIC_URL'),
+        // Passed to AsyncAws\S3\S3Client, overriding the defaults set by `accountId`.
         'clientConfig' => [
-            'version' => 'latest',
-            'region' => env('AWS_S3_REGION'),
-            'bucket' => env('AWS_S3_BUCKET'),
-            'credentials' => [
-                'key' => env('AWS_S3_KEY'),
-                'secret' => env('AWS_S3_SECRET'),
-            ],
+            'accessKeyId' => env('R2_ACCESS_KEY_ID'),
+            'accessKeySecret' => env('R2_SECRET_ACCESS_KEY'),
         ],
     ],
     'Cloudflare' => [
@@ -46,7 +46,7 @@ bin/cake plugin load RemoteFiles
                 'hash' => 'your-account-hash',
             ],
             'Auth' => [
-                'account' => env('CLOUDFLARE_IMAGES_ACCOUNT'),
+                'account' => env('CLOUDFLARE_ACCOUNT_ID'),
                 'token' => env('CLOUDFLARE_IMAGES_TOKEN'),
             ],
         ],
@@ -54,11 +54,31 @@ bin/cake plugin load RemoteFiles
 ],
 ```
 
+To use Amazon S3 instead, set `'RemoteStorage' => 'S3'` and add:
+
+```php
+'S3' => [
+    'bucket' => env('AWS_S3_BUCKET'),
+    'prefix' => 'files/example.com',
+    // Optional, e.g. a CDN domain. Defaults to https://<bucket>.s3.amazonaws.com
+    'publicUrl' => null,
+    'clientConfig' => [
+        'region' => env('AWS_S3_REGION'),
+        'accessKeyId' => env('AWS_S3_KEY'),
+        'accessKeySecret' => env('AWS_S3_SECRET'),
+    ],
+],
+```
+
+Each storage config may also set `managerClass`, a class in `RemoteFiles\Lib` or a fully qualified class
+implementing `RemoteManagerInterface`. It defaults to `S3Manager`, which serves both R2 and S3. Tests can point
+it at a stub so no requests are made.
+
 ## Upload behavior
 
-Each key is an upload field. On save, an uploaded file is written to remote storage, the field is set to the
-client file name, and the remote name and extension are stored in the `remoteField` and `extField` columns. On
-delete, the remote file is removed.
+Each key is an upload field. On save, an uploaded file is sent to remote storage, or to Cloudflare Images when
+`cloudflareImage` is set. The field is set to the client file name, and the remote name and extension are stored
+in the `remoteField` and `extField` columns.
 
 ```php
 $this->addBehavior('RemoteFiles.Upload', [
@@ -69,17 +89,26 @@ $this->addBehavior('RemoteFiles.Upload', [
 ]);
 ```
 
-| Option            | Default         | Description                                                     |
-|-------------------|-----------------|-----------------------------------------------------------------|
-| `remoteField`     | `remote`        | Column for the remote file name, without extension              |
-| `extField`        | `extension`     | Column for the file extension                                   |
-| `prefix`          | the table name  | Prefix of the generated remote file name                        |
-| `cloudflareImage` | `false`         | Also upload to, and delete from, Cloudflare Images              |
-| `deleteEnabled`   | `true`          | Delete the remote file when the entity is deleted               |
+| Option            | Default        | Description                                                             |
+|-------------------|----------------|-------------------------------------------------------------------------|
+| `remoteField`     | `remote`       | Column for the remote file name, without extension                      |
+| `extField`        | `extension`    | Column for the file extension                                           |
+| `prefix`          | the table name | Prefix of the generated remote file name                                |
+| `cloudflareImage` | `false`        | Upload to, and delete from, Cloudflare Images instead of remote storage |
+| `deleteEnabled`   | `true`         | Delete the remote file when the entity is deleted or the file replaced  |
 
 Defaults for every field can be changed with the `defaults` key. An empty upload is dropped before marshalling
 when the field's validator allows empty values, so editing a record without choosing a file keeps the existing
 one.
+
+The upload runs after the row is written, inside the save transaction, so a failed upload rolls the save back
+and a failed save uploads nothing. Deleting a record, or replacing its file, removes the old remote file once
+the outermost transaction commits, and not at all if it rolls back. This also works for records saved or
+deleted through an association. For dependent `hasMany` associations, set `cascadeCallbacks` so the children's
+files are deleted too.
+
+Known gaps: if the upload succeeds but the commit then fails, the uploaded file is left behind; and a save with
+`'atomic' => false` outside a transaction keeps its row when the upload fails.
 
 ## Helper
 
@@ -99,3 +128,15 @@ unless `class` is given. The same URL builders are available outside views throu
 * `1.x`: CakePHP 4
 * `2.x`: CakePHP 5, PHP 8.1+
 * `3.x`: CakePHP 5.4+, PHP 8.5+
+* `4.x`: CakePHP 5.4.5+, PHP 8.5+. R2 by default, direct Cloudflare Images uploads
+
+## Upgrading from 3.x
+
+* Storage config is passed to the manager, and `RemoteStorage` defaults to `R2`. Set `'RemoteStorage' => 'S3'`
+  to stay on S3.
+* `bucket` moves out of `clientConfig` to the storage config, and `clientConfig` is now passed to
+  `AsyncAws\S3\S3Client`: use `accessKeyId` and `accessKeySecret` instead of `credentials`, and drop `version`.
+* `deliveryBase` is replaced by `publicUrl`.
+* `cloudflareImage` fields upload straight to Cloudflare Images and are no longer written to remote storage.
+  Existing image IDs keep working, and deleting an image also removes the copy 3.x stored.
+* `CloudflareImage::uploadUrl()` is replaced by `upload()`, and its client is a `Cake\Http\Client`.
