@@ -232,6 +232,21 @@ class UploadBehaviorTest extends RemoteFilesTestCase
         $this->assertSame([$entity->get('remote') . '.PDF'], RecordingManager::$deletes);
     }
 
+    public function testDeleteFailureAfterCommitIsLogged(): void
+    {
+        Configure::write('RemoteFiles.RemoteStorage', 'S3');
+        Configure::delete('RemoteFiles.S3.bucket');
+        $Uploads = $this->table(['filename' => []]);
+        $entity = $Uploads->newEntity(
+            ['filename' => 'Report.pdf', 'remote' => 'uploads-1', 'extension' => 'pdf'],
+            ['validate' => false],
+        );
+        $Uploads->saveOrFail($entity);
+
+        $this->assertTrue($Uploads->delete($entity));
+        $this->assertSame(0, $Uploads->find()->count());
+    }
+
     public function testDeleteRolledBackKeepsFile(): void
     {
         $entity = $this->Uploads->newEntity(['filename' => $this->upload()]);
@@ -307,7 +322,7 @@ class UploadBehaviorTest extends RemoteFilesTestCase
         $this->assertMatchesRegularExpression("/name=\"id\"\r\n\r\n{$remote}\r\n/", $body);
 
         $this->assertTrue($Uploads->delete($entity));
-        $this->assertSame(["{$remote}.PDF"], RecordingManager::$deletes, 'Also removes a 3.x storage copy');
+        $this->assertSame([], RecordingManager::$deletes, 'Images are deleted from Cloudflare only');
         $delete = $this->cloudflareAdapter->requests[1];
         $this->assertSame('DELETE', $delete->getMethod());
         $this->assertStringEndsWith("/images/v1/{$remote}", (string)$delete->getUri());

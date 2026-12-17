@@ -139,11 +139,15 @@ class S3ManagerTest extends RemoteFilesTestCase
         );
     }
 
-    public function testGetRemoteUrlR2WithoutPublicUrlThrows(): void
+    public function testGetRemoteUrlR2WithoutPublicUrlIsEmpty(): void
     {
         $config = ['publicUrl' => ''] + Configure::read('RemoteFiles.R2');
 
-        $this->expectException(CakeException::class);
-        (new S3Manager($config))->getRemoteUrl('foo.pdf');
+        $this->assertSame('', (new S3Manager($config))->getRemoteUrl('foo.pdf'));
+    }
+
+    public function testGetRemoteUrlWithoutBucketOrPublicUrlIsEmpty(): void
+    {
+        $this->assertSame('', (new S3Manager(['prefix' => 'files']))->getRemoteUrl('foo.pdf'));
     }
 }

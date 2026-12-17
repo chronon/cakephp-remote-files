@@ -9,6 +9,7 @@ use Cake\Core\Exception\CakeException;
 use Cake\Database\TypeFactory;
 use Cake\Datasource\EntityInterface;
 use Cake\Event\EventInterface;
+use Cake\Log\Log;
 use Cake\ORM\Behavior;
 use Cake\Utility\Text;
 use Psr\Http\Message\UploadedFileInterface;
@@ -16,6 +17,7 @@ use RemoteFiles\Database\Type\FileType;
 use RemoteFiles\Lib\CloudflareImage;
 use RemoteFiles\Lib\ManagerFactory;
 use RemoteFiles\Lib\RemoteManagerInterface;
+use Throwable;
 use WeakMap;
 
 /**
@@ -215,8 +217,7 @@ class UploadBehavior extends Behavior
     /**
      * Delete a remote file after the outermost transaction commits, or now if there is none.
      *
-     * Image fields are deleted from Cloudflare Images and from remote storage, which removes the copy that
-     * 3.x stored there.
+     * Failures are logged, not thrown.
      *
      * @param array<string, mixed> $settings The field settings
      * @param string $remote The remote name, without extension
@@ -229,9 +230,14 @@ class UploadBehavior extends Behavior
             return;
         }
         $this->_table->getConnection()->afterCommit(function () use ($settings, $remote, $extension): void {
-            $this->manager->remoteDelete("{$remote}.{$extension}");
-            if ($settings['cloudflareImage']) {
-                $this->cloudflare()->delete($remote);
+            try {
+                if ($settings['cloudflareImage']) {
+                    $this->cloudflare()->delete($remote);
+                } else {
+                    $this->manager->remoteDelete("{$remote}.{$extension}");
+                }
+            } catch (Throwable $e) {
+                Log::error("RemoteFiles: could not delete `{$remote}`: " . $e->getMessage());
             }
         });
     }

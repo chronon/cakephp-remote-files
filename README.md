@@ -109,8 +109,20 @@ the outermost transaction commits, and not at all if it rolls back. This also wo
 deleted through an association. For dependent `hasMany` associations, set `cascadeCallbacks` so the children's
 files are deleted too.
 
-Known gaps: if the upload succeeds but the commit then fails, the uploaded file is left behind; and a save with
-`'atomic' => false` outside a transaction keeps its row when the upload fails.
+Remote deletes run after the commit, so a failed delete is logged, not thrown. Image fields are deleted from
+Cloudflare Images only. Building a file URL logs an error and returns an empty string when the storage config
+can't build one.
+
+Uploads run while the save transaction is open, so a slow upload holds its row locks. Set a Cloudflare
+`timeout` in `clientConfig` to bound it.
+
+Known gaps:
+
+* A file uploaded before the save fails is left behind. This happens when the commit fails after the upload,
+  when a later upload field on the same entity fails, or when a later record in the same associated save fails.
+* On connections with savepoints enabled, a file can still be deleted after its nested transaction is rolled
+  back, because Cake keeps the after-commit callback until the outer transaction commits.
+* A save with `'atomic' => false` outside a transaction keeps its row when the upload fails.
 
 ## Helper
 
@@ -140,5 +152,6 @@ unless `class` is given. The same URL builders are available outside views throu
   `AsyncAws\S3\S3Client`: use `accessKeyId` and `accessKeySecret` instead of `credentials`, and drop `version`.
 * `deliveryBase` is replaced by `publicUrl`.
 * `cloudflareImage` fields upload straight to Cloudflare Images and are no longer written to remote storage.
-  Existing image IDs keep working, and deleting an image also removes the copy 3.x stored.
+  Existing image IDs keep working. The copies 3.x stored in S3 are not deleted with their images; remove
+  them by key prefix (the table name, e.g. `content_images-`) if they're no longer needed.
 * `CloudflareImage::uploadUrl()` is replaced by `upload()`, and its client is a `Cake\Http\Client`.

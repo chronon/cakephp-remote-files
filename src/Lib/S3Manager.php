@@ -72,22 +72,22 @@ class S3Manager implements RemoteManagerInterface
     }
 
     /**
-     * The public URL of a remote file.
+     * The public URL of a remote file, or an empty string, logged, when the config can't build one.
      *
      * @param string $remote The remote path
      * @return string
-     * @throws \Cake\Core\Exception\CakeException When a custom endpoint is used without a `publicUrl`
      */
     public function getRemoteUrl(string $remote): string
     {
         $base = (string)($this->config['publicUrl'] ?? '');
         if ($base === '') {
-            if (isset($this->clientConfig()['endpoint'])) {
-                throw new CakeException(
-                    'RemoteFiles storage config requires a `publicUrl` for R2 or a custom endpoint',
-                );
+            $bucket = $this->config['bucket'] ?? null;
+            if (isset($this->clientConfig()['endpoint']) || !is_string($bucket) || $bucket === '') {
+                Log::error('RemoteFiles: storage config needs a `publicUrl` (or, for S3, a `bucket`) to build URLs');
+
+                return '';
             }
-            $base = "https://{$this->bucket()}.s3.amazonaws.com";
+            $base = "https://{$bucket}.s3.amazonaws.com";
         }
 
         return rtrim($base, '/') . '/' . $this->key($remote);
