@@ -6,12 +6,12 @@
     "require": {
         "php": ">=8.5",
         "async-aws/s3": "^3.5",
-        "cakephp/cakephp": "^5.4"
+        "cakephp/cakephp": "^5.4.5"
     },
     "require-dev": {
-        "cakephp/cakephp-codesniffer": "^5.3",
-        "phpstan/phpstan": "^2.3",
-        "phpunit/phpunit": "^13.4"
+        "cakephp/cakephp-codesniffer": "^5.3.2",
+        "phpstan/phpstan": "^2.4",
+        "phpunit/phpunit": "^13.5.4"
     },
     "autoload": {
         "psr-4": {
