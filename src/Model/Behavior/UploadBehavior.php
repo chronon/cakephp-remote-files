@@ -16,9 +16,10 @@ use RemoteFiles\Database\Type\FileType;
 use RemoteFiles\Lib\CloudflareImage;
 use RemoteFiles\Lib\ManagerFactory;
 use RemoteFiles\Lib\RemoteManagerInterface;
+use WeakMap;
 
 /**
- * Uploads files to remote storage on save and removes them on delete.
+ * Uploads files to remote storage or Cloudflare Images on save, and removes them after delete.
  *
  * Each config key other than `defaults` is an upload field, with settings merged over `defaults`.
  */
@@ -39,6 +40,16 @@ class UploadBehavior extends Behavior
     protected RemoteManagerInterface $manager;
 
     /**
+     * Uploads queued in `beforeSave` and the files they replace, per entity.
+     *
+     * @var \WeakMap<\Cake\Datasource\EntityInterface, array{
+     *     uploads: list<array{settings: array<string, mixed>, file: \Psr\Http\Message\UploadedFileInterface, remote: string, extension: string}>,
+     *     replaced: list<array{settings: array<string, mixed>, remote: string, extension: string}>
+     * }>
+     */
+    protected WeakMap $pending;
+
+    /**
      * @param array<string, mixed> $config The behavior config
      * @return void
      */
@@ -54,6 +65,7 @@ class UploadBehavior extends Behavior
         $this->_table->setSchema($schema);
 
         $this->manager = ManagerFactory::create();
+        $this->pending = new WeakMap();
     }
 
     /**
@@ -79,14 +91,18 @@ class UploadBehavior extends Behavior
     }
 
     /**
+     * Name each new upload and set its fields on the entity, queueing the upload for `afterSave`.
+     *
      * @param \Cake\Event\EventInterface<\Cake\ORM\Table> $event The event
-     * @param \Cake\Datasource\EntityInterface $entity The entity being saved
+     * @param \Cake\Datasource\EntityInterface $entity The entity
      * @param \ArrayObject<string, mixed> $options The save options
      * @return void
-     * @throws \Cake\Core\Exception\CakeException When an upload failed or could not be written
+     * @throws \Cake\Core\Exception\CakeException When an upload failed
      */
     public function beforeSave(EventInterface $event, EntityInterface $entity, ArrayObject $options): void
     {
+        $uploads = [];
+        $replaced = [];
         foreach ($this->fieldSettings() as $field => $settings) {
             $file = $entity->get($field);
             if (!$file instanceof UploadedFileInterface) {
@@ -95,12 +111,61 @@ class UploadBehavior extends Behavior
             if ($file->getError() !== UPLOAD_ERR_OK) {
                 throw new CakeException("There was an error uploading `{$field}`");
             }
-            $this->upload($field, $settings, $entity, $file);
+
+            $oldRemote = $entity->isNew() ? null : $entity->getOriginal($settings['remoteField']);
+            if (is_string($oldRemote) && $oldRemote !== '') {
+                $replaced[] = [
+                    'settings' => $settings,
+                    'remote' => $oldRemote,
+                    'extension' => (string)$entity->getOriginal($settings['extField']),
+                ];
+            }
+
+            $prefix = $settings['prefix'] ?? null ?: $this->_table->getTable();
+            $clientName = (string)$file->getClientFilename();
+            $extension = pathinfo($clientName, PATHINFO_EXTENSION);
+            $remote = Configure::read('RemoteFiles.globalPrefix', '') . $prefix . '-' . Text::uuid();
+
+            $entity->set($field, $clientName);
+            $entity->set($settings['remoteField'], $remote);
+            $entity->set($settings['extField'], $extension);
+            $uploads[] = ['settings' => $settings, 'file' => $file, 'remote' => $remote, 'extension' => $extension];
+        }
+
+        if ($uploads) {
+            $this->pending[$entity] = ['uploads' => $uploads, 'replaced' => $replaced];
         }
     }
 
     /**
-     * Remove the remote files of a deleted entity.
+     * Upload the queued files, then delete the files they replaced once the transaction commits.
+     *
+     * This runs inside the save transaction, so a failed upload rolls the save back.
+     *
+     * @param \Cake\Event\EventInterface<\Cake\ORM\Table> $event The event
+     * @param \Cake\Datasource\EntityInterface $entity The entity
+     * @param \ArrayObject<string, mixed> $options The save options
+     * @return void
+     * @throws \Cake\Core\Exception\CakeException When an upload fails
+     */
+    public function afterSave(EventInterface $event, EntityInterface $entity, ArrayObject $options): void
+    {
+        $pending = $this->pending[$entity] ?? null;
+        if ($pending === null) {
+            return;
+        }
+        unset($this->pending[$entity]);
+
+        foreach ($pending['uploads'] as $upload) {
+            $this->upload($upload['settings'], $upload['file'], $upload['remote'], $upload['extension']);
+        }
+        foreach ($pending['replaced'] as $old) {
+            $this->deleteAfterCommit($old['settings'], $old['remote'], $old['extension']);
+        }
+    }
+
+    /**
+     * Delete the entity's remote files once the transaction commits.
      *
      * @param \Cake\Event\EventInterface<\Cake\ORM\Table> $event The event
      * @param \Cake\Datasource\EntityInterface $entity The deleted entity
@@ -111,52 +176,64 @@ class UploadBehavior extends Behavior
     {
         foreach ($this->fieldSettings() as $settings) {
             $remote = $entity->get($settings['remoteField']);
-            if ($settings['deleteEnabled'] !== true || !is_string($remote) || $remote === '') {
-                continue;
-            }
-            $this->manager->remoteDelete($remote . '.' . $entity->get($settings['extField']));
-            if ($settings['cloudflareImage']) {
-                $this->cloudflare()->delete($remote);
+            if (is_string($remote) && $remote !== '') {
+                $this->deleteAfterCommit($settings, $remote, (string)$entity->get($settings['extField']));
             }
         }
     }
 
     /**
-     * @param string $field The upload field
+     * Upload a file to Cloudflare Images for image fields, or to remote storage otherwise.
+     *
      * @param array<string, mixed> $settings The field settings
-     * @param \Cake\Datasource\EntityInterface $entity The entity being saved
      * @param \Psr\Http\Message\UploadedFileInterface $file The uploaded file
+     * @param string $remote The remote name, without extension
+     * @param string $extension The file extension
      * @return void
-     * @throws \Cake\Core\Exception\CakeException When the file could not be written or sent to Cloudflare Images
+     * @throws \Cake\Core\Exception\CakeException When the upload fails
      */
-    protected function upload(
-        string $field,
-        array $settings,
-        EntityInterface $entity,
-        UploadedFileInterface $file,
-    ): void {
-        $prefix = $settings['prefix'] ?? null ?: $this->_table->getTable();
-        $clientName = (string)$file->getClientFilename();
-        $extension = pathinfo($clientName, PATHINFO_EXTENSION);
-        $remote = Configure::read('RemoteFiles.globalPrefix', '') . $prefix . '-' . Text::uuid();
+    protected function upload(array $settings, UploadedFileInterface $file, string $remote, string $extension): void
+    {
         $fileName = "{$remote}.{$extension}";
-
         if ($settings['cloudflareImage']) {
             if (!$this->cloudflare()->upload($file, $remote)) {
                 throw new CakeException("There was an error uploading `{$fileName}` to Cloudflare Images");
             }
-        } else {
-            $stream = $file->getStream();
-            if ($stream->isSeekable()) {
-                $stream->rewind();
-            }
-            if (!$this->manager->remoteWrite($fileName, $stream->getContents())) {
-                throw new CakeException("There was an error remote writing `{$fileName}`");
-            }
+
+            return;
         }
-        $entity->set($field, $clientName);
-        $entity->set($settings['remoteField'], $remote);
-        $entity->set($settings['extField'], $extension);
+
+        $stream = $file->getStream();
+        if ($stream->isSeekable()) {
+            $stream->rewind();
+        }
+        if (!$this->manager->remoteWrite($fileName, $stream->getContents())) {
+            throw new CakeException("There was an error remote writing `{$fileName}`");
+        }
+    }
+
+    /**
+     * Delete a remote file after the outermost transaction commits, or now if there is none.
+     *
+     * Image fields are deleted from Cloudflare Images and from remote storage, which removes the copy that
+     * 3.x stored there.
+     *
+     * @param array<string, mixed> $settings The field settings
+     * @param string $remote The remote name, without extension
+     * @param string $extension The file extension
+     * @return void
+     */
+    protected function deleteAfterCommit(array $settings, string $remote, string $extension): void
+    {
+        if ($settings['deleteEnabled'] !== true) {
+            return;
+        }
+        $this->_table->getConnection()->afterCommit(function () use ($settings, $remote, $extension): void {
+            $this->manager->remoteDelete("{$remote}.{$extension}");
+            if ($settings['cloudflareImage']) {
+                $this->cloudflare()->delete($remote);
+            }
+        });
     }
 
     /**
