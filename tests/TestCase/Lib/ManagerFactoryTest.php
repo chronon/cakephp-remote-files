@@ -13,8 +13,26 @@ use stdClass;
 
 class ManagerFactoryTest extends RemoteFilesTestCase
 {
+    public function testDefaultsToR2WithS3Manager(): void
+    {
+        Configure::delete('RemoteFiles.RemoteStorage');
+
+        $manager = ManagerFactory::create();
+        $this->assertInstanceOf(S3Manager::class, $manager);
+        $this->assertSame('https://files.example.com/files/test/foo.pdf', $manager->getRemoteUrl('foo.pdf'));
+    }
+
+    public function testPassesStorageConfig(): void
+    {
+        $manager = ManagerFactory::create();
+
+        $this->assertSame('https://test-bucket.s3.amazonaws.com/files/test/foo.pdf', $manager->getRemoteUrl('foo.pdf'));
+    }
+
     public function testShortClassName(): void
     {
+        Configure::write('RemoteFiles.S3.managerClass', 'S3Manager');
+
         $this->assertInstanceOf(S3Manager::class, ManagerFactory::create());
     }
 
@@ -26,7 +44,7 @@ class ManagerFactoryTest extends RemoteFilesTestCase
         $this->assertInstanceOf(RecordingManager::class, ManagerFactory::create());
     }
 
-    public function testMissingManagerClass(): void
+    public function testMissingStorageConfig(): void
     {
         Configure::write('RemoteFiles.RemoteStorage', 'Nope');
 

@@ -5,29 +5,27 @@ namespace RemoteFiles\Test\TestCase\Model\Behavior;
 
 use Cake\Core\Configure;
 use Cake\Core\Exception\CakeException;
+use Cake\Http\Client;
+use Cake\Http\Client\Response;
 use Cake\ORM\Table;
-use GuzzleHttp\Client;
-use GuzzleHttp\Handler\MockHandler;
-use GuzzleHttp\HandlerStack;
-use GuzzleHttp\Middleware;
-use GuzzleHttp\Psr7\Response;
 use Laminas\Diactoros\StreamFactory;
 use Laminas\Diactoros\UploadedFile;
 use RemoteFiles\Lib\CloudflareImage;
+use RemoteFiles\Test\TestApp\Http\QueueAdapter;
 use RemoteFiles\Test\TestApp\Lib\RecordingManager;
 use RemoteFiles\Test\TestApp\Model\Behavior\TestUploadBehavior;
 use RemoteFiles\Test\TestCase\RemoteFilesTestCase;
 
 class UploadBehaviorTest extends RemoteFilesTestCase
 {
-    protected array $fixtures = ['plugin.RemoteFiles.Uploads'];
+    protected array $fixtures = ['plugin.RemoteFiles.Uploads', 'plugin.RemoteFiles.Galleries'];
 
     protected Table $Uploads;
 
     /**
      * @var list<array{request: \Psr\Http\Message\RequestInterface}>
      */
-    protected array $cloudflareRequests = [];
+    protected QueueAdapter $cloudflareAdapter;
 
     protected function setUp(): void
     {
@@ -61,12 +59,10 @@ class UploadBehaviorTest extends RemoteFilesTestCase
 
     protected function fakeCloudflare(int $responses, int $status = 200): void
     {
-        $this->cloudflareRequests = [];
-        $body = json_encode(['success' => $status === 200]);
-        $queue = array_fill(0, $responses, new Response($status, [], $body));
-        $stack = HandlerStack::create(new MockHandler($queue));
-        $stack->push(Middleware::history($this->cloudflareRequests));
-        TestUploadBehavior::$cloudflare = new CloudflareImage([], new Client(['handler' => $stack]));
+        $body = (string)json_encode(['success' => $status === 200]);
+        $queue = array_fill(0, $responses, new Response(["HTTP/1.1 {$status} Status"], $body));
+        $this->cloudflareAdapter = new QueueAdapter($queue);
+        TestUploadBehavior::$cloudflare = new CloudflareImage([], new Client(['adapter' => $this->cloudflareAdapter]));
     }
 
     public function testColumnTypeMapped(): void
@@ -120,13 +116,71 @@ class UploadBehaviorTest extends RemoteFilesTestCase
         $this->Uploads->save($entity);
     }
 
-    public function testRemoteWriteFailureThrows(): void
+    public function testRemoteWriteFailureRollsBackSave(): void
     {
         RecordingManager::$fail = true;
         $entity = $this->Uploads->newEntity(['filename' => $this->upload()]);
 
-        $this->expectException(CakeException::class);
-        $this->Uploads->save($entity);
+        try {
+            $this->Uploads->save($entity);
+            $this->fail('Expected a CakeException');
+        } catch (CakeException) {
+        }
+        $this->assertSame(0, $this->Uploads->find()->count());
+    }
+
+    public function testRulesFailureUploadsNothing(): void
+    {
+        $this->Uploads->rulesChecker()->add(fn() => false, 'never');
+        $entity = $this->Uploads->newEntity(['filename' => $this->upload()]);
+
+        $this->assertFalse($this->Uploads->save($entity));
+        $this->assertSame([], RecordingManager::$writes);
+    }
+
+    public function testReplaceDeletesOldFileAfterSave(): void
+    {
+        $entity = $this->Uploads->newEntity(['filename' => $this->upload()]);
+        $this->Uploads->saveOrFail($entity);
+        $old = $entity->get('remote');
+
+        $entity = $this->Uploads->patchEntity($this->Uploads->get($entity->get('id')), [
+            'filename' => $this->upload(UPLOAD_ERR_OK, 'New.pdf'),
+        ]);
+        $this->Uploads->saveOrFail($entity);
+
+        $this->assertNotSame($old, $entity->get('remote'));
+        $this->assertArrayHasKey($entity->get('remote') . '.pdf', RecordingManager::$writes);
+        $this->assertSame(["{$old}.PDF"], RecordingManager::$deletes);
+    }
+
+    public function testReplaceRolledBackKeepsOldFile(): void
+    {
+        $entity = $this->Uploads->newEntity(['filename' => $this->upload()]);
+        $this->Uploads->saveOrFail($entity);
+
+        $this->Uploads->getConnection()->transactional(function () use ($entity): bool {
+            $entity = $this->Uploads->patchEntity($this->Uploads->get($entity->get('id')), [
+                'filename' => $this->upload(UPLOAD_ERR_OK, 'New.pdf'),
+            ]);
+            $this->Uploads->saveOrFail($entity);
+
+            return false;
+        });
+
+        $this->assertSame([], RecordingManager::$deletes);
+    }
+
+    public function testReplaceWithDeleteDisabledKeepsOldFile(): void
+    {
+        $Uploads = $this->table(['filename' => ['deleteEnabled' => false]]);
+        $entity = $Uploads->newEntity(['filename' => $this->upload()]);
+        $Uploads->saveOrFail($entity);
+
+        $entity = $Uploads->patchEntity($Uploads->get($entity->get('id')), ['filename' => $this->upload()]);
+        $Uploads->saveOrFail($entity);
+
+        $this->assertSame([], RecordingManager::$deletes);
     }
 
     public function testEmptyUploadKeepsValueWhenEmptyAllowed(): void
@@ -163,6 +217,76 @@ class UploadBehaviorTest extends RemoteFilesTestCase
         $this->assertSame([], RecordingManager::$deletes);
     }
 
+    public function testDeleteWaitsForCommit(): void
+    {
+        $entity = $this->Uploads->newEntity(['filename' => $this->upload()]);
+        $this->Uploads->saveOrFail($entity);
+
+        $this->Uploads->getConnection()->transactional(function () use ($entity): bool {
+            $this->Uploads->deleteOrFail($entity);
+            $this->assertSame([], RecordingManager::$deletes);
+
+            return true;
+        });
+
+        $this->assertSame([$entity->get('remote') . '.PDF'], RecordingManager::$deletes);
+    }
+
+    public function testDeleteFailureAfterCommitIsLogged(): void
+    {
+        Configure::write('RemoteFiles.RemoteStorage', 'S3');
+        Configure::delete('RemoteFiles.S3.bucket');
+        $Uploads = $this->table(['filename' => []]);
+        $entity = $Uploads->newEntity(
+            ['filename' => 'Report.pdf', 'remote' => 'uploads-1', 'extension' => 'pdf'],
+            ['validate' => false],
+        );
+        $Uploads->saveOrFail($entity);
+
+        $this->assertTrue($Uploads->delete($entity));
+        $this->assertSame(0, $Uploads->find()->count());
+    }
+
+    public function testDeleteRolledBackKeepsFile(): void
+    {
+        $entity = $this->Uploads->newEntity(['filename' => $this->upload()]);
+        $this->Uploads->saveOrFail($entity);
+
+        $this->Uploads->getConnection()->transactional(function () use ($entity): bool {
+            $this->Uploads->deleteOrFail($entity);
+
+            return false;
+        });
+
+        $this->assertSame([], RecordingManager::$deletes);
+        $this->assertSame(1, $this->Uploads->find()->count());
+    }
+
+    public function testAssociatedSaveUploadsAndReplaces(): void
+    {
+        $Galleries = $this->getTableLocator()->get('Galleries');
+        $Galleries->hasMany('Uploads');
+
+        $gallery = $Galleries->newEntity(
+            ['name' => 'Gallery', 'uploads' => [['filename' => $this->upload()]]],
+            ['associated' => ['Uploads']],
+        );
+        $Galleries->saveOrFail($gallery);
+        $old = $gallery->get('uploads')[0]->get('remote');
+        $this->assertArrayHasKey("{$old}.PDF", RecordingManager::$writes);
+
+        $gallery = $Galleries->get($gallery->get('id'), contain: ['Uploads']);
+        $upload = $gallery->get('uploads')[0];
+        $gallery = $Galleries->patchEntity(
+            $gallery,
+            ['uploads' => [['id' => $upload->get('id'), 'filename' => $this->upload(UPLOAD_ERR_OK, 'New.pdf')]]],
+            ['associated' => ['Uploads']],
+        );
+        $Galleries->saveOrFail($gallery);
+
+        $this->assertSame(["{$old}.PDF"], RecordingManager::$deletes);
+    }
+
     public function testDeleteDisabled(): void
     {
         $Uploads = $this->table(['filename' => ['deleteEnabled' => false]]);
@@ -190,14 +314,16 @@ class UploadBehaviorTest extends RemoteFilesTestCase
         $Uploads->saveOrFail($entity);
         $remote = $entity->get('remote');
 
-        $upload = $this->cloudflareRequests[0]['request'];
+        $this->assertSame([], RecordingManager::$writes, 'Images go straight to Cloudflare, not to storage');
+        $upload = $this->cloudflareAdapter->requests[0];
         $this->assertSame('POST', $upload->getMethod());
         $body = (string)$upload->getBody();
-        $this->assertStringContainsString("https://remote.test/{$remote}.PDF", $body);
-        $this->assertStringContainsString($remote, $body);
+        $this->assertStringContainsString('file contents', $body);
+        $this->assertMatchesRegularExpression("/name=\"id\"\r\n\r\n{$remote}\r\n/", $body);
 
         $this->assertTrue($Uploads->delete($entity));
-        $delete = $this->cloudflareRequests[1]['request'];
+        $this->assertSame([], RecordingManager::$deletes, 'Images are deleted from Cloudflare only');
+        $delete = $this->cloudflareAdapter->requests[1];
         $this->assertSame('DELETE', $delete->getMethod());
         $this->assertStringEndsWith("/images/v1/{$remote}", (string)$delete->getUri());
     }

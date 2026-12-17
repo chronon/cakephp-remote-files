@@ -14,17 +14,22 @@ abstract class RemoteFilesTestCase extends TestCase
         Configure::write('RemoteFiles', [
             'RemoteStorage' => 'S3',
             'S3' => [
-                'managerClass' => 'S3Manager',
-                'deliveryBase' => 's3.amazonaws.com',
+                'bucket' => 'test-bucket',
                 'prefix' => 'files/test',
                 'clientConfig' => [
-                    'version' => 'latest',
                     'region' => 'us-east-2',
-                    'bucket' => 'test-bucket',
-                    'credentials' => [
-                        'key' => 's3key123',
-                        'secret' => 's3secret123',
-                    ],
+                    'accessKeyId' => 's3key123',
+                    'accessKeySecret' => 's3secret123',
+                ],
+            ],
+            'R2' => [
+                'accountId' => 'cfaccount123',
+                'bucket' => 'r2-bucket',
+                'prefix' => 'files/test',
+                'publicUrl' => 'https://files.example.com',
+                'clientConfig' => [
+                    'accessKeyId' => 'r2key123',
+                    'accessKeySecret' => 'r2secret123',
                 ],
             ],
             'Cloudflare' => [

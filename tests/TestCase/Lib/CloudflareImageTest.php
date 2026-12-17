@@ -4,48 +4,68 @@ declare(strict_types=1);
 namespace RemoteFiles\Test\TestCase\Lib;
 
 use Cake\Core\Configure;
-use GuzzleHttp\Client;
-use GuzzleHttp\Exception\ConnectException;
-use GuzzleHttp\Handler\MockHandler;
-use GuzzleHttp\HandlerStack;
-use GuzzleHttp\Middleware;
-use GuzzleHttp\Psr7\Request;
-use GuzzleHttp\Psr7\Response;
+use Cake\Http\Client;
+use Cake\Http\Client\Exception\NetworkException;
+use Cake\Http\Client\Request;
+use Cake\Http\Client\Response;
 use InvalidArgumentException;
+use Laminas\Diactoros\StreamFactory;
+use Laminas\Diactoros\UploadedFile;
 use Psr\Http\Message\RequestInterface;
 use RemoteFiles\Lib\CloudflareImage;
+use RemoteFiles\Test\TestApp\Http\QueueAdapter;
 use RemoteFiles\Test\TestCase\RemoteFilesTestCase;
 
 class CloudflareImageTest extends RemoteFilesTestCase
 {
-    /**
-     * @var list<array{request: \Psr\Http\Message\RequestInterface}>
-     */
-    protected array $history = [];
+    protected QueueAdapter $adapter;
 
     /**
-     * @param list<\Psr\Http\Message\ResponseInterface|\Throwable> $queue
-     * @param array{token?: string, account?: string, apiUrl?: string} $config
+     * @param list<\Cake\Http\Client\Response|\Throwable> $queue Responses or exceptions, in order
+     * @param array{token?: string, account?: string, apiUrl?: string} $config Config overrides
+     * @return \RemoteFiles\Lib\CloudflareImage
      */
     protected function cloudflare(array $queue, array $config = []): CloudflareImage
     {
-        $this->history = [];
-        $stack = HandlerStack::create(new MockHandler($queue));
-        $stack->push(Middleware::history($this->history));
+        $this->adapter = new QueueAdapter($queue);
 
-        return new CloudflareImage($config, new Client(['handler' => $stack]));
+        return new CloudflareImage($config, new Client(['adapter' => $this->adapter]));
+    }
+
+    protected function response(int $status, string $body = ''): Response
+    {
+        return new Response(["HTTP/1.1 {$status} Status"], $body);
     }
 
     protected function lastRequest(): RequestInterface
     {
-        $this->assertCount(1, $this->history);
+        $this->assertCount(1, $this->adapter->requests);
 
-        return $this->history[0]['request'];
+        return $this->adapter->requests[0];
+    }
+
+    protected function image(): UploadedFile
+    {
+        $stream = (new StreamFactory())->createStream('image bytes');
+        $stream->seek(3);
+
+        return new UploadedFile($stream, 11, UPLOAD_ERR_OK, 'photo.jpg', 'image/jpeg');
     }
 
     public function testDefaultClient(): void
     {
         $this->assertInstanceOf(Client::class, (new CloudflareImage())->client);
+    }
+
+    public function testClientConfig(): void
+    {
+        $adapter = new QueueAdapter([$this->response(200, '{"success":true}')]);
+        Configure::write('RemoteFiles.Cloudflare.Images.clientConfig', ['adapter' => $adapter, 'timeout' => 5]);
+
+        $cloudflare = new CloudflareImage();
+        $this->assertSame(5, $cloudflare->client->getConfig('timeout'));
+        $this->assertTrue($cloudflare->delete('17'));
+        $this->assertCount(1, $adapter->requests);
     }
 
     public function testMissingConfigThrows(): void
@@ -59,7 +79,7 @@ class CloudflareImageTest extends RemoteFilesTestCase
     public function testConfigOverridesAndEmptyValuesFallBack(): void
     {
         $cloudflare = $this->cloudflare(
-            [new Response(200, [], '{"success":true}')],
+            [$this->response(200, '{"success":true}')],
             ['token' => 'override-token', 'account' => '', 'apiUrl' => 'https://cf.test/%s/images'],
         );
 
@@ -69,11 +89,11 @@ class CloudflareImageTest extends RemoteFilesTestCase
         $this->assertSame('Bearer override-token', $request->getHeaderLine('Authorization'));
     }
 
-    public function testUploadUrlSuccess(): void
+    public function testUploadSuccess(): void
     {
-        $cloudflare = $this->cloudflare([new Response(200, [], '{"success":true,"result":{"id":"17"}}')]);
+        $cloudflare = $this->cloudflare([$this->response(200, '{"success":true,"result":{"id":"17"}}')]);
 
-        $this->assertTrue($cloudflare->uploadUrl('https://example.com/image.jpg', '17'));
+        $this->assertTrue($cloudflare->upload($this->image(), '17'));
         $request = $this->lastRequest();
         $this->assertSame('POST', $request->getMethod());
         $this->assertSame(
@@ -81,49 +101,45 @@ class CloudflareImageTest extends RemoteFilesTestCase
             (string)$request->getUri(),
         );
         $this->assertSame('Bearer cftoken123', $request->getHeaderLine('Authorization'));
+        $this->assertStringStartsWith('multipart/form-data', $request->getHeaderLine('Content-Type'));
         $body = (string)$request->getBody();
-        $this->assertStringContainsString('https://example.com/image.jpg', $body);
-        $this->assertStringContainsString('name="id"', $body);
+        $this->assertStringContainsString('name="file"; filename="photo.jpg"', $body);
+        $this->assertStringContainsString('image bytes', $body);
+        $this->assertMatchesRegularExpression('/name="id"\r\n\r\n17\r\n/', $body);
     }
 
-    public function testUploadUrlUnsuccessfulBody(): void
+    public function testUploadUnsuccessfulBody(): void
     {
-        $cloudflare = $this->cloudflare([new Response(200, [], '{"success":false}')]);
+        $cloudflare = $this->cloudflare([$this->response(200, '{"success":false}')]);
 
-        $this->assertFalse($cloudflare->uploadUrl('https://example.com/image.jpg', '17'));
+        $this->assertFalse($cloudflare->upload($this->image(), '17'));
     }
 
-    public function testUploadUrlInvalidJson(): void
+    public function testUploadInvalidJson(): void
     {
-        $cloudflare = $this->cloudflare([new Response(200, [], 'not json')]);
+        $cloudflare = $this->cloudflare([$this->response(200, 'not json')]);
 
-        $this->assertFalse($cloudflare->uploadUrl('https://example.com/image.jpg', '17'));
+        $this->assertFalse($cloudflare->upload($this->image(), '17'));
     }
 
-    public function testUploadUrlExistingImageIsSuccess(): void
+    public function testUploadServerError(): void
     {
-        $cloudflare = $this->cloudflare([new Response(409, [], '{"success":false}')]);
+        $cloudflare = $this->cloudflare([$this->response(500)]);
 
-        $this->assertTrue($cloudflare->uploadUrl('https://example.com/image.jpg', '17'));
+        $this->assertFalse($cloudflare->upload($this->image(), '17'));
     }
 
-    public function testUploadUrlServerError(): void
+    public function testUploadConnectionError(): void
     {
-        $cloudflare = $this->cloudflare([new Response(500)]);
+        $request = new Request('https://cf.test', 'POST');
+        $cloudflare = $this->cloudflare([new NetworkException('down', $request)]);
 
-        $this->assertFalse($cloudflare->uploadUrl('https://example.com/image.jpg', '17'));
-    }
-
-    public function testUploadUrlConnectionError(): void
-    {
-        $cloudflare = $this->cloudflare([new ConnectException('down', new Request('POST', 'test'))]);
-
-        $this->assertFalse($cloudflare->uploadUrl('https://example.com/image.jpg', '17'));
+        $this->assertFalse($cloudflare->upload($this->image(), '17'));
     }
 
     public function testDelete(): void
     {
-        $cloudflare = $this->cloudflare([new Response(200, [], '{"success":true}')]);
+        $cloudflare = $this->cloudflare([$this->response(200, '{"success":true}')]);
 
         $this->assertTrue($cloudflare->delete('17'));
         $request = $this->lastRequest();
@@ -133,14 +149,14 @@ class CloudflareImageTest extends RemoteFilesTestCase
 
     public function testDeleteNotFound(): void
     {
-        $cloudflare = $this->cloudflare([new Response(404)]);
+        $cloudflare = $this->cloudflare([$this->response(404)]);
 
         $this->assertFalse($cloudflare->delete('17'));
     }
 
     public function testGet(): void
     {
-        $cloudflare = $this->cloudflare([new Response(200, [], '{"success":true,"result":{"id":"17"}}')]);
+        $cloudflare = $this->cloudflare([$this->response(200, '{"success":true,"result":{"id":"17"}}')]);
 
         $this->assertSame('{"success":true,"result":{"id":"17"}}', $cloudflare->get('17'));
         $this->assertSame('GET', $this->lastRequest()->getMethod());
@@ -148,7 +164,7 @@ class CloudflareImageTest extends RemoteFilesTestCase
 
     public function testGetFailure(): void
     {
-        $cloudflare = $this->cloudflare([new Response(404)]);
+        $cloudflare = $this->cloudflare([$this->response(404)]);
 
         $this->assertNull($cloudflare->get('17'));
     }
