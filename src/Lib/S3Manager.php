@@ -26,13 +26,9 @@ class S3Manager implements RemoteManagerInterface
     /**
      * @param array<string, mixed> $config Storage config
      * @param \AsyncAws\S3\S3Client|null $client Client to use instead of one built from the config
-     * @throws \Cake\Core\Exception\CakeException When `bucket` is missing
      */
     public function __construct(protected array $config = [], ?S3Client $client = null)
     {
-        if (!is_string($config['bucket'] ?? null) || $config['bucket'] === '') {
-            throw new CakeException('RemoteFiles storage config requires a `bucket`');
-        }
         $this->client = $client;
     }
 
@@ -43,7 +39,7 @@ class S3Manager implements RemoteManagerInterface
     {
         try {
             $this->client()->putObject([
-                'Bucket' => $this->config['bucket'],
+                'Bucket' => $this->bucket(),
                 'Key' => $this->key($path),
                 'Body' => $contents,
             ])->resolve();
@@ -63,7 +59,7 @@ class S3Manager implements RemoteManagerInterface
     {
         try {
             $this->client()->deleteObject([
-                'Bucket' => $this->config['bucket'],
+                'Bucket' => $this->bucket(),
                 'Key' => $this->key($remote),
             ])->resolve();
         } catch (AsyncAwsException $exception) {
@@ -91,7 +87,7 @@ class S3Manager implements RemoteManagerInterface
                     'RemoteFiles storage config requires a `publicUrl` for R2 or a custom endpoint',
                 );
             }
-            $base = "https://{$this->config['bucket']}.s3.amazonaws.com";
+            $base = "https://{$this->bucket()}.s3.amazonaws.com";
         }
 
         return rtrim($base, '/') . '/' . $this->key($remote);
@@ -131,6 +127,20 @@ class S3Manager implements RemoteManagerInterface
         $prefix = trim((string)($this->config['prefix'] ?? ''), '/');
 
         return $prefix === '' ? $path : "{$prefix}/{$path}";
+    }
+
+    /**
+     * @return string
+     * @throws \Cake\Core\Exception\CakeException When `bucket` is missing
+     */
+    protected function bucket(): string
+    {
+        $bucket = $this->config['bucket'] ?? null;
+        if (!is_string($bucket) || $bucket === '') {
+            throw new CakeException('RemoteFiles storage config requires a `bucket`');
+        }
+
+        return $bucket;
     }
 
     /**

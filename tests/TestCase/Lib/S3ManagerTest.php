@@ -40,10 +40,19 @@ class S3ManagerTest extends RemoteFilesTestCase
         return new S3Manager($config, $client);
     }
 
-    public function testMissingBucketThrows(): void
+    public function testMissingBucketThrowsOnUse(): void
     {
+        $manager = new S3Manager(['prefix' => 'files']);
+
         $this->expectException(CakeException::class);
-        new S3Manager(['prefix' => 'files']);
+        $manager->remoteWrite('foo.txt', 'contents');
+    }
+
+    public function testMissingBucketAllowedWithPublicUrl(): void
+    {
+        $manager = new S3Manager(['prefix' => 'files', 'publicUrl' => 'https://files.example.com']);
+
+        $this->assertSame('https://files.example.com/files/foo.pdf', $manager->getRemoteUrl('foo.pdf'));
     }
 
     public function testRemoteWriteS3(): void
