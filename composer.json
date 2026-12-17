@@ -5,6 +5,7 @@
     "license": "MIT",
     "require": {
         "php": ">=8.5",
+        "ext-fileinfo": "*",
         "async-aws/s3": "^3.5",
         "cakephp/cakephp": "^5.4.5"
     },

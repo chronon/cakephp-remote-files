@@ -7,6 +7,7 @@ use AsyncAws\Core\Exception\Exception as AsyncAwsException;
 use AsyncAws\S3\S3Client;
 use Cake\Core\Exception\CakeException;
 use Cake\Log\Log;
+use finfo;
 
 /**
  * Stores files through the S3 API, on Cloudflare R2 or Amazon S3.
@@ -42,6 +43,7 @@ class S3Manager implements RemoteManagerInterface
                 'Bucket' => $this->bucket(),
                 'Key' => $this->key($path),
                 'Body' => $contents,
+                'ContentType' => (new finfo(FILEINFO_MIME_TYPE))->buffer($contents) ?: 'application/octet-stream',
             ])->resolve();
         } catch (AsyncAwsException $exception) {
             Log::error(__METHOD__ . ": {$path}: " . $exception->getMessage());

@@ -14,7 +14,7 @@ use Symfony\Component\HttpClient\Response\MockResponse;
 class S3ManagerTest extends RemoteFilesTestCase
 {
     /**
-     * @var list<array{method: string, url: string, body: string}>
+     * @var list<array{method: string, url: string, body: string, headers: array<string, list<string>>}>
      */
     protected array $requests = [];
 
@@ -29,7 +29,12 @@ class S3ManagerTest extends RemoteFilesTestCase
     {
         $this->requests = [];
         $http = new MockHttpClient(function (string $method, string $url, array $options) use ($status) {
-            $this->requests[] = ['method' => $method, 'url' => $url, 'body' => (string)($options['body'] ?? '')];
+            $this->requests[] = [
+                'method' => $method,
+                'url' => $url,
+                'body' => (string)($options['body'] ?? ''),
+                'headers' => $options['normalized_headers'] ?? [],
+            ];
             $body = $status === 200 ? '' : '<Error><Code>AccessDenied</Code><Message>denied</Message></Error>';
 
             return new MockResponse($body, ['http_code' => $status]);
@@ -38,6 +43,18 @@ class S3ManagerTest extends RemoteFilesTestCase
         $client = new S3Client((new S3Manager($config))->clientConfig(), null, $http);
 
         return new S3Manager($config, $client);
+    }
+
+    /**
+     * The Content-Type of the last request.
+     *
+     * @return string
+     */
+    protected function contentType(): string
+    {
+        $header = $this->requests[0]['headers']['content-type'][0] ?? '';
+
+        return trim(explode(':', $header, 2)[1] ?? '');
     }
 
     public function testMissingBucketThrowsOnUse(): void
@@ -61,6 +78,15 @@ class S3ManagerTest extends RemoteFilesTestCase
         $this->assertSame('PUT', $this->requests[0]['method']);
         $this->assertSame('https://test-bucket.s3.us-east-2.amazonaws.com/files/test/foo.txt', $this->requests[0]['url']);
         $this->assertSame('contents', $this->requests[0]['body']);
+    }
+
+    public function testRemoteWriteSendsDetectedContentType(): void
+    {
+        $this->assertTrue($this->manager()->remoteWrite('doc.pdf', "%PDF-1.4\n%test\n"));
+        $this->assertSame('application/pdf', $this->contentType());
+
+        $this->assertTrue($this->manager()->remoteWrite('notes.txt', 'plain text'));
+        $this->assertSame('text/plain', $this->contentType());
     }
 
     public function testRemoteWriteR2(): void
